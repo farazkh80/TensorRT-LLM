@@ -489,6 +489,48 @@ def test_fgs_producer_matches_default_without_negative_zero(num_tokens: int, nor
         assert not (a.view(torch.int16) == -32768).any()
 
 
+@pytest.mark.parametrize("from_word", [False, True], ids=["rows", "word"])
+@pytest.mark.parametrize("fuse_add", [False, True], ids=["mix", "add"])
+@pytest.mark.parametrize("num_candidates", [3, 5])
+@pytest.mark.parametrize("num_tokens", [1, 16, 64])
+@torch.no_grad()
+def test_fgs_producer_rearms_previous_slot(
+    num_tokens: int, num_candidates: int, fuse_add: bool, from_word: bool
+) -> None:
+    """``rearm_prev`` leaves the outputs bit-identical, stores -0.0 over exactly the first M (or rows-word) rows of
+    the previous slot and M into the own rows word."""
+    word_rows, cap = 40, 64
+    x = _inputs(num_tokens, num_candidates, seed=7)
+    args = (x["prefix"], x["bank"], x["res_w"], x["rms_w"], EPS)
+    kwargs = dict(
+        addend=x["addend"] if fuse_add else None,
+        out_norm_weight=x["out_w"],
+        out_norm_eps=EPS,
+        fgs_producer=True,
+    )
+
+    def run(rearm: bool):
+        out = torch.empty_like(x["prefix"])
+        updated = torch.empty_like(x["prefix"]) if fuse_add else None
+        prev = torch.ones(cap, HIDDEN_SIZE, dtype=torch.bfloat16, device="cuda")
+        prev_rows = torch.tensor([word_rows], dtype=torch.int32, device="cuda")
+        rows = torch.zeros(1, dtype=torch.int32, device="cuda")
+        rearm_prev = (prev, rows, prev_rows if from_word else None) if rearm else None
+        attn_res_mix(*args, out=out, updated=updated, rearm_prev=rearm_prev, **kwargs)
+        torch.cuda.synchronize()
+        return out, updated, prev, rows
+
+    out0, updated0, _, _ = run(False)
+    out1, updated1, prev, rows = run(True)
+    assert torch.equal(out0.view(torch.int16), out1.view(torch.int16))
+    if fuse_add:
+        assert torch.equal(updated0.view(torch.int16), updated1.view(torch.int16))
+    rearmed = word_rows if from_word else num_tokens
+    assert (prev[:rearmed].view(torch.int16) == -0x8000).all()
+    assert (prev[rearmed:] == 1).all()
+    assert rows.item() == num_tokens
+
+
 @pytest.mark.parametrize("num_tokens", [16, 300, 8192])
 @torch.no_grad()
 def test_fgs_build_leaves_default_dispatch_intact(num_tokens: int) -> None:

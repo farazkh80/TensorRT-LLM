@@ -127,3 +127,30 @@ def test_absent_config_is_fgs_off():
     assert recipe.mode() == "off"
     assert (edges.MIN_ROWS, edges.MAX_ROWS, mla_chain.MIN_ROWS, mla_chain.MAX_ROWS) == before
     assert recipe.slot_allowed("kda.attn_o", 16) and recipe.moe_on("recv_norm", 128)
+
+
+@pytest.mark.parametrize("count", [2, 12, 13, 92])
+def test_moe_next_producer_slots_alternate(count, monkeypatch):
+    """Neighbouring MoE layers, including the last and the next forward's first, never share a slot, and each layer
+    re-arms the slot its predecessor wrote."""
+    monkeypatch.setattr(moe_chain, "_last_ordinal", {})
+    taken = []
+    for _ in range(2):
+        for ordinal in range(count):
+            taken.append(moe_chain._slots_of("test", ordinal, count))
+    for (mine, _), (next_mine, next_prev) in zip(taken, taken[1:]):
+        assert mine != next_mine and next_prev == mine
+    assert {mine for mine, _ in taken} == set(range(2 + count % 2))
+
+
+@pytest.mark.parametrize("layers, ok", [(range(3, 15), True), (range(3, 16), False)])
+def test_moe_next_producer_slots_reject_odd_slices(layers, ok, monkeypatch):
+    """Repeated forwards over a slice of the MoE layers wrap correctly only for an even slice."""
+    monkeypatch.setattr(moe_chain, "_last_ordinal", {})
+    for ordinal in layers:
+        moe_chain._slots_of("test", ordinal, 92)
+    if ok:
+        moe_chain._slots_of("test", layers[0], 92)
+    else:
+        with pytest.raises(RuntimeError, match="never re-armed"):
+            moe_chain._slots_of("test", layers[0], 92)

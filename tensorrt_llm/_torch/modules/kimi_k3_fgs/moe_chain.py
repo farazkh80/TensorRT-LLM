@@ -28,6 +28,7 @@ from typing import Callable, Dict, Mapping, Optional, Tuple
 
 import torch
 
+from ....logger import logger
 from ..multi_stream_utils import do_multi_stream
 from . import edges as k3_edges
 from . import moe_streams
@@ -41,11 +42,9 @@ SF_VEC = 32
 # The MoE edges a recipe can list (``recipe.py`` validates ``moe.<edge>`` names against EDGES + V2_EDGES).
 EDGES = ("fc1_fc2",)
 _COMM_EDGES = frozenset(("recv_norm",))
-# FC1 -> FC2 (Lamport): FC1 writes act / act_sf into the FC1_ACT / FC1_SF slots (armed 0x80 / 0xFF) by TMA store,
-# FC2 checks each act chunk with a TMA report_valid load, and the edge workspaces' reset stream re-arms the rows FC2
-# reports.
-FC1_ACT = "moe.fc1_act"
-FC1_SF = "moe.fc1_sf"
+# FC1 -> FC2 (Lamport): FC1 writes act / act_sf into a slot pair (armed 0x80 / 0xFF) by TMA store, FC2 checks each
+# act chunk with a TMA report_valid load and stores the padded rows it used into the pair's rows word, and the next MoE
+# layer's FC1 re-arms those rows (``_Fc1Pairs``).
 # Rows per rank the expert-path edges serve (the fc1_fc2 / recv_norm windows end at 128); the tail edges stop where
 # the split-K up-projection consumer does.
 FGS_MAX_ROWS = 128
@@ -57,9 +56,9 @@ ROUTER_MAX_ROWS = 64
 
 
 V2_EDGES = ("mix_latent", "recv_norm")
-# Edges whose producer is the pre-MoE mix: it writes the MoE input into a -0-armed slot (``mix_out``).
+# Edges whose producer is the pre-MoE mix: it writes the MoE input into a -0-armed slot (``mix_out``), and the next
+# MoE layer's mix re-arms it (``_MixSlots``).
 _MIX_EDGES = frozenset(("mix_latent",))
-MIX_X = "moe.x"
 MODEL_HIDDEN = 7168
 MIX_MAX_ROWS = 64
 
@@ -100,11 +99,87 @@ def _resolve(entry: str):
 @dataclass
 class Fc1Slots:
     """The Lamport FC1 -> FC2 slot pair of one MoE forward: ``act`` / ``act_sf`` (rows past the workspace's are never
-    touched) and the int32 [1] word FC2 stores its padded rows into."""
+    touched), the int32 [1] word FC2 stores its padded rows into, and the previous MoE layer's pair (act, act_sf,
+    rows word), which this layer's FC1 re-arms."""
 
     act: torch.Tensor
     act_sf: torch.Tensor
     rows_used: torch.Tensor
+    prev: Tuple[torch.Tensor, torch.Tensor, torch.Tensor]
+
+
+def _slot_index(ordinal: int, count: int) -> int:
+    """The slot of the ``ordinal``-th of ``count`` MoE layers: neighbouring layers, including the last and the next
+    forward's first, never share one (two alternate; an odd count gives the last layer a third)."""
+    return 2 if count % 2 and ordinal == count - 1 else ordinal % 2
+
+
+# Edge -> ordinal of the MoE layer that took its slot last (host order, which is also each graph's replay order).
+_last_ordinal: Dict[str, int] = {}
+
+
+def _slots_of(edge: str, ordinal: int, count: int) -> Tuple[int, int]:
+    """The slot of MoE layer ``ordinal`` and the previous layer's slot, which its producer re-arms. Slots are fixed per
+    layer so that every captured graph agrees on them; a forward's first layer therefore re-arms the previous forward's
+    last slot only when forwards run every MoE layer or an even run of them."""
+    prev = _slot_index((ordinal - 1) % count, count)
+    last = _last_ordinal.get(edge)
+    if last is not None and _slot_index(last, count) != prev:
+        raise RuntimeError(
+            f"MoE {edge}: MoE layer {ordinal} after layer {last} would write a slot that was never re-armed"
+        )
+    _last_ordinal[edge] = ordinal
+    return _slot_index(ordinal, count), prev
+
+
+class _Fc1Pairs:
+    """The FC1 -> FC2 slot pairs of one device, armed here once; each MoE layer's FC1 re-arms the previous layer's
+    pair (rows word: the rows FC2 used)."""
+
+    def __init__(self, device: torch.device, rows: int, pairs: int):
+        self.act = torch.full((pairs, rows, INTER), 0x80, dtype=torch.uint8, device=device).view(
+            torch.float8_e4m3fn
+        )
+        self.act_sf = torch.full(
+            (pairs, rows, INTER // SF_VEC), 0xFF, dtype=torch.uint8, device=device
+        )
+        self.rows_used = torch.zeros(pairs, dtype=torch.int32, device=device)
+
+    def pair(self, i: int) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.act[i], self.act_sf[i], self.rows_used[i : i + 1]
+
+
+_fc1_pairs: Dict[torch.device, _Fc1Pairs] = {}
+# Every MoE layer with a Lamport FC1 -> FC2 edge, in construction (= forward) order.
+_fc1_layers: list = []
+
+
+class _MixSlots:
+    """The pre-MoE mix slots of one device (bf16 -0.0), armed here once, and the rows word of each; each MoE layer's
+    mix re-arms the previous layer's slot."""
+
+    def __init__(self, device: torch.device, slots: int):
+        self.x = torch.full(
+            (slots, MIX_MAX_ROWS, MODEL_HIDDEN), -0x8000, dtype=torch.int16, device=device
+        ).view(torch.bfloat16)
+        self.rows_used = torch.zeros(slots, dtype=torch.int32, device=device)
+
+    def holds(self, t: torch.Tensor) -> bool:
+        base = self.x.data_ptr()
+        return base <= t.data_ptr() < base + self.x.numel() * self.x.element_size()
+
+
+@dataclass
+class MixSlot:
+    """The pre-MoE mix output slot of one forward and the ``attn_res_mix`` ``rearm_prev`` of its mix."""
+
+    tensor: torch.Tensor
+    rearm_prev: Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]
+
+
+_mix_slots: Dict[torch.device, _MixSlots] = {}
+# Every MoE layer with a pre-MoE mix slot, in construction (= forward) order.
+_mix_layers: list = []
 
 
 def _max_tokens_per_rank() -> int:
@@ -367,11 +442,10 @@ def _edge_rows(edge: str) -> tuple:
 
 
 class _Call:
-    """One forward of one MoE layer: the edges it runs and their leases (``edges.acquire*``)."""
+    """One forward of one MoE layer: the edges it runs and their slots."""
 
     def __init__(self, layer: "_Layer", rows: int):
         self.rows = rows
-        self.leases: Dict[str, object] = {}
         self.fc1: Optional[Fc1Slots] = None
         if layer.fc1_fc2_lamport and 1 <= rows <= FGS_MAX_ROWS:
             self._acquire_fc1_slots(layer, rows)
@@ -380,37 +454,52 @@ class _Call:
         low, high = _edge_rows("fc1_fc2")
         if not (low <= rows <= high and k3_recipe.moe_on("fc1_fc2", rows)):
             return
-        p = layer.workspace(layer.ep * rows).act.shape[0]
-        act = k3_edges.acquire_bytes(FC1_ACT, rows, p, window=(1, FGS_MAX_ROWS))
-        sf = (
-            None
-            if act is None
-            else k3_edges.acquire_bytes(FC1_SF, rows, p, window=(1, FGS_MAX_ROWS))
-        )
-        if sf is None:
-            if act is not None:
-                k3_edges.consumed(act)
+        count = len(_fc1_layers)
+        if count < 2:
+            raise ValueError("MoE fc1_fc2 needs two or more MoE layers")
+        pairs = _fc1_pairs.get(layer.device)
+        if pairs is None:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "MoE fc1_fc2: slots are allocated by an eager forward, before capture"
+                )
+            from ..fine_grained_sync_fill import compile_sentinel_fill_bounded
+
+            pairs = _fc1_pairs[layer.device] = _Fc1Pairs(
+                layer.device, layer.fc1_slot_rows, 2 + count % 2
+            )
+            compile_sentinel_fill_bounded()
+            nbytes = pairs.act[0].nbytes + pairs.act_sf[0].nbytes
+            logger.info(f"MoE fc1_fc2: {pairs.act.shape[0]} slot pairs of {nbytes} B")
+        if layer.workspace(layer.ep * rows).act.shape[0] > pairs.act.shape[1]:
             return
-        if act.slot != sf.slot:
-            raise RuntimeError(f"{FC1_ACT} slot {act.slot} and {FC1_SF} slot {sf.slot} must pair")
-        self.leases["fc1_fc2"] = act
-        self.leases["fc1_sf"] = sf
-        self.fc1 = Fc1Slots(act.tensor.view(torch.float8_e4m3fn), sf.tensor, act.bound)
+        mine, prev = _slots_of("fc1_fc2", layer.fc1_ordinal, count)
+        self.fc1 = Fc1Slots(*pairs.pair(mine), prev=pairs.pair(prev))
+
+    def rearm_skipped(self) -> None:
+        """This forward's FC1 does not run: re-arm the previous pair it would have re-armed."""
+        if self.fc1 is None:
+            return
+        from ..fine_grained_sync_fill import sentinel_fill_bounded_
+
+        act, act_sf, rows = self.fc1.prev
+        for tensor, word in ((act, -0x7F7F7F80), (act_sf, -1)):
+            nbytes = tensor.numel() * tensor.element_size()
+            sentinel_fill_bounded_(
+                tensor.view(-1).view(torch.uint8),
+                rows,
+                nbytes,
+                nbytes,
+                nbytes // tensor.shape[0],
+                word,
+            )
 
     def fc1_slots(self, rows: int) -> Tuple[torch.Tensor, torch.Tensor]:
         """The Lamport FC1 -> FC2 slots as the workspace's ``rows``-row ``act`` / ``act_sf``."""
         act, sf = self.fc1.act, self.fc1.act_sf
         if act.shape[0] < rows:
-            raise RuntimeError(f"{FC1_ACT}: a {act.shape[0]}-row slot for a {rows}-row workspace")
+            raise RuntimeError(f"MoE fc1_fc2: a {act.shape[0]}-row slot for a {rows}-row workspace")
         return act[:rows], sf[:rows]
-
-    def on(self, edge: str) -> bool:
-        return edge in self.leases
-
-    def consumed(self, edge: str) -> None:
-        lease = self.leases.get(edge)
-        if lease is not None:
-            k3_edges.consumed(lease)
 
 
 class _Layer:
@@ -437,13 +526,13 @@ class _Layer:
         # keeps.
         self.balanced_ids = False
         self.entry_kernels: Tuple[str, ...] = ()
-        layer_idx = getattr(routed_experts, "layer_idx", None)
         if edges & _MIX_EDGES:
-            k3_edges.declare(MIX_X, MODEL_HIDDEN, layer_idx, max_rows=MIX_MAX_ROWS, min_rows=1)
+            self.mix_ordinal = len(_mix_layers)
+            _mix_layers.append(self)
         self.fc1_fc2_lamport = "fc1_fc2" in edges
         if self.fc1_fc2_lamport:
             # The workspace's act rows for any R the edge serves (the tile_n bucket's largest R).
-            slot_rows = max(
+            self.fc1_slot_rows = max(
                 max_permuted(
                     _bucket_rows(self.ep * rows, self.num_experts, self.max_rows),
                     self.num_local,
@@ -451,22 +540,8 @@ class _Layer:
                 )
                 for rows in range(1, FGS_MAX_ROWS + 1)
             )
-            # The framework arms a 1-byte edge by dtype: the E4M3 act slots with -0, the uint8 scale slots with 0xFF.
-            for name, width, dtype, shared in (
-                (FC1_ACT, INTER, torch.float8_e4m3fn, None),
-                (FC1_SF, INTER // SF_VEC, torch.uint8, FC1_ACT),
-            ):
-                k3_edges.declare_bytes(
-                    name,
-                    width,
-                    dtype,
-                    slot_rows,
-                    layer_idx,
-                    max_rows=FGS_MAX_ROWS,
-                    policy=None,
-                    bounded=shared is None,
-                    bounds_from=shared,
-                )
+            self.fc1_ordinal = len(_fc1_layers)
+            _fc1_layers.append(self)
         self.tail_fused = a2a is not None
         self.inbox = "recv_norm" in edges and self.tail_fused
         self.entry_events = None
@@ -491,8 +566,9 @@ class _Layer:
         ``enable_pdl``; with ``fc1_fc2`` FC1 runs its Lamport build and FC2 waits on the slots."""
         kw = {"routing": {"enable_pdl": _pdl()}, "fc1": {}, "fc2": {"enable_pdl": _pdl()}}
         sync = StageSync({}, {})
-        if call is not None and call.on("fc1_fc2") and self.fc1_fc2_lamport:
+        if call is not None and call.fc1 is not None:
             kw["fc1"]["lamport"] = True
+            kw["fc1"]["rearm_prev"] = call.fc1.prev
             sync.waits["fc1_fc2"] = EdgeSync("fc1_fc2", "lamport", call.fc1.rows_used)
         if sync.waits or sync.publishes:
             kw["fc2"]["fgs"] = sync
@@ -523,11 +599,8 @@ class _Layer:
                 else None
             ),
         )
-        if call is not None:
-            for edge in ("fc1_fc2", "fc1_sf"):
-                call.consumed(edge)
-            if self.tail_fused:
-                self.call = call
+        if call is not None and self.tail_fused:
+            self.call = call
 
     def _combine_norm(self, call: _Call, final_hidden_states: torch.Tensor) -> torch.Tensor:
         """Push, then reduce the received rows and apply the latent RMSNorm in one kernel; ``run_tail`` takes the
@@ -552,12 +625,11 @@ class _Layer:
         return out
 
     def abandon(self) -> None:
-        """The stock runner takes this forward: its producers never run, so its edges stay off (released
-        unwritten; the step reset re-arms them)."""
+        """The stock runner takes this forward: its producers never run, so its edges stay off and the previous
+        layer's FC1 -> FC2 pair its FC1 would have re-armed is re-armed here."""
         call, self.call = self.call, None
         if call is not None:
-            for edge in call.leases:
-                call.consumed(edge)
+            call.rearm_skipped()
 
     def install_comm(self, comm) -> None:
         """Wrap the CuteA2A dispatch / combine that ``moe.comm.install`` put on ``comm`` so a forward on the CuTe
@@ -894,33 +966,62 @@ def _router_max_rows() -> int:
 
 
 def _mix_sync(layer: _Layer, edge: str, hidden_states: torch.Tensor) -> Optional[StageSync]:
-    """The ``mix_latent`` consumer side: the MoE input itself, when it lives in the ``mix_out`` slot and the edge is
+    """The ``mix_latent`` consumer side: the MoE input itself, when it lives in a ``mix_out`` slot and the edge is
     on."""
+    slots = _mix_slots.get(hidden_states.device)
     if (
         edge not in layer.edges
         or not k3_recipe.moe_on(edge, hidden_states.shape[0])
-        or k3_edges.lease_containing(hidden_states) is None
+        or slots is None
+        or not slots.holds(hidden_states)
     ):
         return None
     return StageSync({edge: EdgeSync(edge, "slot", hidden_states)}, {})
 
 
-def mix_out(runtime, rows: int):
+def mix_out(runtime, rows: int) -> Optional[MixSlot]:
     """The slot the pre-MoE mix writes the MoE input into when ``mix_latent`` is on, or None for its plain buffer.
-    The mix stores it as an FGS producer (no -0, dependents launched at entry); the slot is released once the MoE
-    block has joined its streams (``mix_done``), which re-arms it on the reset stream."""
+    The mix stores it as an FGS producer (no -0, dependents launched at entry) and re-arms the previous MoE layer's
+    slot after its own stores: the rows it writes, or, as a forward's first MoE layer, the rows word of that slot."""
     layer = getattr(getattr(runtime, "routed_experts", None), "_k3_moe_layer", None)
-    if layer is None or not any(k3_recipe.moe_on(e, rows) for e in layer.edges & _MIX_EDGES):
+    if (
+        layer is None
+        or not any(k3_recipe.moe_on(e, rows) for e in layer.edges & _MIX_EDGES)
+        or not 1 <= rows <= MIX_MAX_ROWS
+        or not k3_edges.in_scope()
+    ):
         return None
-    lease = k3_edges.acquire(MIX_X, rows, window=(1, MIX_MAX_ROWS))
-    return lease
+    from .. import kimi_k3_cute_gemm
 
-
-def mix_done(hidden_states: torch.Tensor) -> None:
-    """Release the ``mix_out`` slot ``hidden_states`` lives in, after the last of its readers was launched."""
-    lease = k3_edges.lease_containing(hidden_states)
-    if lease is not None:
-        k3_edges.consumed(lease)
+    if not kimi_k3_cute_gemm.fgs_dsl():
+        return None
+    count = len(_mix_layers)
+    if count < 2:
+        raise ValueError("MoE mix_latent needs two or more MoE layers")
+    slots = _mix_slots.get(layer.device)
+    if slots is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "MoE mix_latent: slots are allocated by an eager forward, before capture"
+            )
+        slots = _mix_slots[layer.device] = _MixSlots(layer.device, 2 + count % 2)
+        logger.info(f"MoE mix_latent: {slots.x.shape[0]} slots of {slots.x[0].nbytes} B")
+    step = k3_edges.step_cache()
+    last = step.get("mix_latent")
+    ordinal = layer.mix_ordinal
+    # A MoE layer that skipped its slot would leave its predecessor's slot written for the next use of that slot.
+    if last is not None and last != ordinal - 1:
+        raise RuntimeError(f"MoE mix_latent: MoE layer {ordinal} follows {last} in one forward")
+    step["mix_latent"] = ordinal
+    mine, prev = _slots_of("mix_latent", ordinal, count)
+    return MixSlot(
+        slots.x[mine][:rows],
+        (
+            slots.x[prev],
+            slots.rows_used[mine : mine + 1],
+            slots.rows_used[prev : prev + 1] if last is None else None,
+        ),
+    )
 
 
 def run_tail(y: torch.Tensor, norm, up_proj, shared: torch.Tensor) -> torch.Tensor:

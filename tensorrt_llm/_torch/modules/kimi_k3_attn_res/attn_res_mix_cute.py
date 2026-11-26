@@ -132,6 +132,7 @@ if _CUTE_AVAILABLE:
             enable_pdl: bool = False,
             fgs_consumer: bool = False,
             fgs_producer: bool = False,
+            rearm_prev: bool = False,
         ):
             assert 2 <= num_candidates <= _MAX_CANDIDATES
             assert norm_mode in ("flashinfer", "kimi")
@@ -164,6 +165,10 @@ if _CUTE_AVAILABLE:
                 assert self.cols % _TMA_BOX == 0 and self.cols // _TMA_BOX <= 256, self.cols
             self.boxes = self.cols // _TMA_BOX
             self.early_trigger = fgs_producer
+            # rearm_prev: after its tokens each CTA stores -0.0 over its columns of the previous MoE layer's mix slot
+            # (the rows it writes, or the previous slot's rows word when given) and CTA (0, 0) stores M into the rows
+            # word of its own slot.
+            self.rearm_prev = rearm_prev
 
         def smem_bytes(self) -> int:
             nbytes = 2 * self.slots * self.slot_stride * 4
@@ -192,6 +197,9 @@ if _CUTE_AVAILABLE:
             eps: Float32,
             eps_out: Float32,
             stream,
+            mPrev: Optional[cute.Tensor] = None,
+            mMineRows: Optional[cute.Tensor] = None,
+            mPrevRows: Optional[cute.Tensor] = None,
         ):
             self._launch(
                 mB,
@@ -207,6 +215,7 @@ if _CUTE_AVAILABLE:
                 eps,
                 eps_out,
                 None,
+                (mPrev, mMineRows, mPrevRows),
                 stream,
             )
 
@@ -227,6 +236,9 @@ if _CUTE_AVAILABLE:
             eps_out: Float32,
             mCnt: cute.Tensor,
             stream,
+            mPrev: Optional[cute.Tensor] = None,
+            mMineRows: Optional[cute.Tensor] = None,
+            mPrevRows: Optional[cute.Tensor] = None,
         ):
             """Host entry of the ``fgs_consumer`` build: ``__call__`` plus the int32[4] counters."""
             self._launch(
@@ -243,6 +255,7 @@ if _CUTE_AVAILABLE:
                 eps,
                 eps_out,
                 mCnt,
+                (mPrev, mMineRows, mPrevRows),
                 stream,
             )
 
@@ -275,6 +288,7 @@ if _CUTE_AVAILABLE:
             eps,
             eps_out,
             mCnt,
+            rearm,
             stream,
         ):
             vec = (1, _VEC)
@@ -306,6 +320,7 @@ if _CUTE_AVAILABLE:
                 gO3,
                 tma_u,
                 gU3,
+                *rearm,
             ).launch(
                 grid=[grid_x, self.C, 1],
                 block=[self.threads, 1, 1],
@@ -382,6 +397,9 @@ if _CUTE_AVAILABLE:
             gO3: Optional[cute.Tensor],
             tma_u: Optional[cute.CopyAtom],
             gU3: Optional[cute.Tensor],
+            mPrev: Optional[cute.Tensor],
+            mMineRows: Optional[cute.Tensor],
+            mPrevRows: Optional[cute.Tensor],
         ):
             N = self.N
             K = N - 1
@@ -623,6 +641,23 @@ if _CUTE_AVAILABLE:
                         cute.arch.cp_async_bulk_commit_group()
                 it = it + 1
 
+            if cutlass.const_expr(self.rearm_prev):
+                if bidx == 0:
+                    if bidy == 0:
+                        if tidx == 0:
+                            mMineRows[0] = M
+                prev_rows = M
+                if cutlass.const_expr(mPrevRows is not None):
+                    prev_rows = mPrevRows[0]
+                prev_base = mPrev.iterator.toint()
+                for r in cutlass.range(bidx, prev_rows, gdim, unroll=1):
+                    for v in cutlass.range_constexpr(V):
+                        col = col0 + v * self.threads
+                        _st_v4_word(
+                            prev_base + (cutlass.Int64(r) * H + cutlass.Int64(col * _VEC)) * 2,
+                            Int32(-0x7FFF8000),
+                        )
+
             if cutlass.const_expr(self.C > 1):
                 if it == 0:
                     cute.arch.cluster_wait()
@@ -783,6 +818,18 @@ if _CUTE_AVAILABLE:
             asm_dialect=llvm.AsmDialect.AD_ATT,
             loc=loc,
             ip=ip,
+        )
+
+    @dsl_user_op
+    def _st_v4_word(addr: cutlass.Int64, w: Int32, *, loc=None, ip=None) -> None:
+        _asm(
+            None,
+            [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+            + [Int32(w).ir_value(loc=loc, ip=ip)] * 4,
+            "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+            "l,r,r,r,r",
+            loc,
+            ip,
         )
 
     @dsl_user_op
@@ -1667,7 +1714,9 @@ def _compiled(
     fgs_producer: bool = False,
     fgs_max_spins: int = 1 << 16,
     fgs_producer_check: bool = False,
+    rearm: str = "",
 ):
+    """``rearm``: "" (no re-arm), "rows" (the previous slot's first M rows) or "word" (its rows word's rows)."""
     if config[0] == "pipe":
         _, vecs, stages, max_chunk, overlap = config
         kernel = AttnResMixPipeKernel(
@@ -1698,12 +1747,23 @@ def _compiled(
             enable_pdl,
             fgs_consumer=fgs_consumer,
             fgs_producer=fgs_producer,
+            rearm_prev=bool(rearm),
         )
     entry = kernel
     extra = []
     if fgs_consumer:
         entry = kernel.call_fgs
         extra = [cute.runtime.make_fake_compact_tensor(Int32, (4,), assumed_align=16)]
+    rearm_args = []
+    if rearm:
+        rearm_args = [
+            cute.runtime.make_fake_compact_tensor(
+                BFloat16, (cute.sym_int(), hidden_size), stride_order=(1, 0), assumed_align=16
+            )
+        ] + [
+            cute.runtime.make_fake_compact_tensor(Int32, (1,), assumed_align=4)
+            for _ in range(2 if rearm == "word" else 1)
+        ]
     act = cute.runtime.make_fake_compact_tensor(
         BFloat16, (cute.sym_int(), hidden_size), stride_order=(1, 0), assumed_align=16
     )
@@ -1730,6 +1790,7 @@ def _compiled(
         Float32(1e-5),
         *extra,
         stream,
+        *rearm_args,
         options="--enable-tvm-ffi",
     )
 
@@ -1780,6 +1841,7 @@ def attn_res_mix(
     fgs_tma_store: bool = True,
     fgs_links_off: bool = False,
     fgs_trigger: str = "entry",
+    rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
 ):
     """Attention-residual mix (+ optional fused add / output RMSNorm).
 
@@ -1801,6 +1863,10 @@ def attn_res_mix(
     software poll, no grid-wait fallback); the "reg" producer writes its outputs through shared memory and TMA
     stores and triggers its dependents at entry. ``fgs_attn_check``, ``fgs_tma_store``, ``fgs_links_off`` and
     ``fgs_trigger`` accept only those builds ("tma", True, False, "entry").
+
+    ``rearm_prev`` (``(prev, rows, prev_rows)``, "reg" ``fgs_producer``): after its own stores the kernel re-arms the
+    previous MoE layer's mix slot ``prev`` (bf16 [>= M, H]) with -0.0 over its first M rows, or ``prev_rows[0]`` rows
+    when ``prev_rows`` (int32 [1]) is given, and stores M into ``rows`` (int32 [1]), its own slot's rows word.
     """
     M, H = prefix.shape
     K = bank.numel() // (M * H)
@@ -1835,6 +1901,25 @@ def attn_res_mix(
         if fgs_counters.numel() != 4 or fgs_counters.dtype != torch.int32:
             raise ValueError("attn_res_mix: fgs_counters must come from make_fgs_counters()")
         extra = [fgs_counters]
+    rearm = ""
+    if rearm_prev is not None:
+        prev, rows, prev_rows = rearm_prev
+        words = (rows,) if prev_rows is None else (rows, prev_rows)
+        if (
+            not fgs_producer
+            or prev.dtype != torch.bfloat16
+            or prev.dim() != 2
+            or prev.shape[1] != H
+            or not prev.is_contiguous()
+            or prev.data_ptr() % 16
+            or any(w.dtype != torch.int32 or w.numel() != 1 for w in words)
+        ):
+            raise ValueError(
+                "attn_res_mix: rearm_prev needs fgs_producer, a contiguous 16-byte aligned bf16 [rows, H] slot"
+                " and int32 [1] rows words"
+            )
+        rearm = "rows" if prev_rows is None else "word"
+        extra += [prev, *words]
     if fgs_consumer or fgs_producer:
         enable_pdl = True
     fn = _compiled(
@@ -1849,6 +1934,7 @@ def attn_res_mix(
         fgs_producer,
         fgs_max_spins if fgs_consumer else 1 << 16,
         fgs_consumer and config[0] == "pipe" and _producer_check(fgs_check, fuse_add, N),
+        rearm,
     )
     if grid_x <= 0:
         grid_x = min(M, _num_sms(prefix.device.index)) if config[0] == "pipe" else M

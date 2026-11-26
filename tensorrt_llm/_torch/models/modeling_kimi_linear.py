@@ -1980,8 +1980,6 @@ class KimiK3MoERuntime(nn.Module):
             self.shared_expert_stream,
             disable_on_compile=True,
         )
-        # Every reader of a mix_out slot (router, latent down, shared expert) is launched and joined here.
-        k3_moe_chain.mix_done(identity)
         if self._defer_shared_allreduce and not overlap_shared_allreduce:
             shared_out = self.shared_experts.down_proj.all_reduce(shared_out)
         if self._reduce_routed_output:
@@ -2571,7 +2569,11 @@ class KimiLinearDecoderLayer(nn.Module):
             )
             else None
         )
-        mix_out_kw = {} if mix_lease is None else dict(out=mix_lease.tensor, fgs_producer=True)
+        mix_out_kw = (
+            {}
+            if mix_lease is None
+            else dict(out=mix_lease.tensor, fgs_producer=True, rearm_prev=mix_lease.rearm_prev)
+        )
         if chain_mix:
             mix_fgs = dict(
                 fgs_consumer=True,
@@ -2579,7 +2581,7 @@ class KimiLinearDecoderLayer(nn.Module):
             )
             owner = k3_kda_chain.mix_owner(self, self.layer_idx, hidden_states.shape[0])
             if mix_lease is not None:
-                mix_fgs["fgs_producer"] = True
+                mix_fgs.update(fgs_producer=True, rearm_prev=mix_lease.rearm_prev)
             if prefix_sum is None:
                 attn_out = hidden_states
                 hidden_states = _cute_attn_res(

@@ -211,6 +211,22 @@ def _tma_store_2d(tma_atom, smem_src, c0, c1, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _st_v4(addr, w, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [cutlass.Int32(w).ir_value(loc=loc, ip=ip)] * 4,
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
 def _tmem_load_16x256b(addrs, *, loc=None, ip=None):
     """One tcgen05.ld.16x256b.x1 per TMEM address, then tcgen05.wait::ld. For each address, thread T
     receives lane T // 4 (values 0, 1) and lane T // 4 + 8 (values 2, 3), both at columns 2 * (T % 4) and
@@ -331,6 +347,7 @@ class Fc1Kernel:
         num_tile_stages: int = 6,
         num_stored_stages: int = 4,
         lamport: bool = False,
+        rearm_prev: bool = False,
     ):
         if n_tile not in (8, 16, 32):
             raise ValueError(f"n_tile must be 8, 16 or 32, got {n_tile}")
@@ -346,6 +363,9 @@ class Fc1Kernel:
         # chunk; the padding rows of an expert's last token tile are stored as zeros (a TMA box covers the whole tile)
         # and their scale bytes as 0.
         self.lamport = lamport
+        # rearm_prev: before their first accumulator the epilogue warps store the sentinel over the rows the previous
+        # MoE layer's FC2 used in that layer's slot pair.
+        self.rearm_prev = rearm_prev
         self.act_tma_store = lamport
         self.act16 = lamport
         self.store_stages = 2 if lamport else 0
@@ -492,6 +512,9 @@ class Fc1Kernel:
         t2e_ptr: cute.Pointer,
         t2l_ptr: cute.Pointer,
         ntiles_ptr: cute.Pointer,
+        rearm_act_ptr: Optional[cute.Pointer],
+        rearm_sf_ptr: Optional[cute.Pointer],
+        rearm_bound_ptr: Optional[cute.Pointer],
         num_experts: cutlass.Int32,
         num_rows: cutlass.Int32,
         num_permuted: cutlass.Int32,
@@ -524,6 +547,11 @@ class Fc1Kernel:
         t2e = cute.make_tensor(t2e_ptr, cute.make_layout((num_tiles_cap,)))
         t2l = cute.make_tensor(t2l_ptr, cute.make_layout((num_tiles_cap,)))
         ntiles = cute.make_tensor(ntiles_ptr, cute.make_layout((1,)))
+        rearm_act = rearm_sf = rearm_bound = None
+        if cutlass.const_expr(self.rearm_prev):
+            rearm_act = cute.make_tensor(rearm_act_ptr, cute.make_layout((1,)))
+            rearm_sf = cute.make_tensor(rearm_sf_ptr, cute.make_layout((1,)))
+            rearm_bound = cute.make_tensor(rearm_bound_ptr, cute.make_layout((1,)))
 
         tiled_mma = self._make_tiled_mma(self.mma_inst_shape_mn)
         tiled_mma_sfb = self._make_tiled_mma(self.mma_inst_shape_mn_sfb)
@@ -622,6 +650,9 @@ class Fc1Kernel:
             t2e,
             t2l,
             ntiles,
+            rearm_act,
+            rearm_sf,
+            rearm_bound,
             num_ctas,
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
@@ -637,6 +668,21 @@ class Fc1Kernel:
             min_blocks_per_mp=1,
             use_pdl=self.use_pdl,
         )
+
+    @cute.jit
+    def _rearm_prev(self, mRearmAct, mRearmSf, mRearmBound, tidx, bidx, num_ctas):
+        """Epilogue warps of every CTA share the 16 B pieces of the previous slot pair's used rows. The kernel's grid
+        wait orders them after the previous layer's FC2 (its reads and its rows word)."""
+        rows = mRearmBound[0]
+        first = bidx * self.num_epilog_threads + tidx
+        stride = num_ctas * self.num_epilog_threads
+        for base, pieces, word in (
+            (mRearmAct.iterator.toint(), rows * (INTER // 16), cutlass.Int32(-0x7F7F7F80)),
+            (mRearmSf.iterator.toint(), rows * (INTER // SF_VEC // 16), cutlass.Int32(-1)),
+        ):
+            rounds = (pieces - first + stride - 1) // stride
+            for r in cutlass.range(0, rounds, 1, unroll=1):
+                _st_v4(base + cutlass.Int64(first + r * stride) * 16, word)
 
     def _s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor):
         tCsSF_compact = cute.filter_zeros(sSF)
@@ -669,6 +715,9 @@ class Fc1Kernel:
         mT2e: cute.Tensor,
         mT2l: cute.Tensor,
         mNumTiles: cute.Tensor,
+        mRearmAct: Optional[cute.Tensor],
+        mRearmSf: Optional[cute.Tensor],
+        mRearmBound: Optional[cute.Tensor],
         num_ctas: cutlass.Int32,
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
@@ -1133,6 +1182,8 @@ class Fc1Kernel:
         if warp_idx <= self.epilog_warp_id[-1]:
             tmem.wait_for_alloc()
             tmem_ptr = tmem.retrieve_ptr(self.acc_dtype)
+            if cutlass.const_expr(self.rearm_prev):
+                self._rearm_prev(mRearmAct, mRearmSf, mRearmBound, tidx, bidx, num_ctas)
             if cutlass.const_expr(self.act_tma_store):
                 if warp_idx == self.epilog_warp_id[0]:
                     cpasync.prefetch_descriptor(tma_atom_act)
@@ -1351,10 +1402,18 @@ def num_ctas_for(x: torch.Tensor, plan) -> int:
     return min(_num_sms(x.device.index), plan.tile_idx_to_expert_idx.shape[0] * NUM_M_TILES)
 
 
-def _launch_args(x, x_sf, weights, plan, act, act_sf):
+def _launch_args(x, x_sf, weights, plan, act, act_sf, rearm_prev):
     num_experts = weights.w3_w1_weight.shape[0]
     num_tiles_cap = plan.tile_idx_to_expert_idx.shape[0]
     num_ctas = num_ctas_for(x, plan)
+    rearm = (None, None, None)
+    if rearm_prev is not None:
+        prev_act, prev_sf, prev_rows = rearm_prev
+        rearm = (
+            _gmem_ptr(cutlass.Int32, prev_act, 16),
+            _gmem_ptr(cutlass.Int32, prev_sf, 16),
+            _gmem_ptr(cutlass.Int32, prev_rows, 4),
+        )
     return (
         _gmem_ptr(cutlass.Float4E2M1FN, weights.w3_w1_weight, 128),
         _gmem_ptr(cutlass.Float8E8M0FNU, weights.w3_w1_weight_scale, 128),
@@ -1366,6 +1425,7 @@ def _launch_args(x, x_sf, weights, plan, act, act_sf):
         _gmem_ptr(cutlass.Int32, plan.tile_idx_to_expert_idx, 4),
         _gmem_ptr(cutlass.Int32, plan.tile_idx_to_mn_limit, 4),
         _gmem_ptr(cutlass.Int32, plan.num_non_exiting_tiles, 4),
+        *rearm,
         cutlass.Int32(num_experts),
         cutlass.Int32(x.shape[0]),
         cutlass.Int32(act.shape[0]),
@@ -1419,7 +1479,7 @@ def _check(x, x_sf, weights, plan, act, act_sf):
         raise ValueError("plan tiles exceed the permuted rows")
 
 
-def run(x, x_sf, weights, plan, act, act_sf, *, lamport=False):
+def run(x, x_sf, weights, plan, act, act_sf, *, lamport=False, rearm_prev=None):
     """FC1 of the moe_chain contract: act[p], act_sf[p] = MXFP8(SiTU-GLU(x[p2e[p] // 16] @ W31[e]^T)) for every
     valid permuted row p of expert e; rows past each tile's mn_limit are left untouched. Launches one kernel on the
     current stream; no allocation, no host synchronization.
@@ -1427,13 +1487,23 @@ def run(x, x_sf, weights, plan, act, act_sf, *, lamport=False):
     ``lamport`` makes it the Lamport FC1 -> FC2 producer: ``act`` / ``act_sf`` are slots armed with 0x80 / 0xFF,
     FC1 never writes those bytes (E4M3 -0 is stored as +0, a scale byte is at most 253), writes each item's act tile
     by TMA store (the padding rows of an expert's last token tile as zeros), and releases FC2 at the scheduler's
-    start."""
+    start.
+
+    ``rearm_prev`` (``(act, act_sf, rows)``, with ``lamport``): the previous MoE layer's slot pair and its int32 [1]
+    rows word; this FC1 re-arms the first ``rows`` rows of both."""
     _check(x, x_sf, weights, plan, act, act_sf)
-    key = (plan.tile_n, weights.gate_cap, weights.linear_cap, _use_pdl(), lamport)
-    args = _launch_args(x, x_sf, weights, plan, act, act_sf)
+    key = (
+        plan.tile_n,
+        weights.gate_cap,
+        weights.linear_cap,
+        _use_pdl(),
+        lamport,
+        rearm_prev is not None,
+    )
+    args = _launch_args(x, x_sf, weights, plan, act, act_sf, rearm_prev)
     stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     compiled = _compiled.get(key)
     if compiled is None:
-        kernel = Fc1Kernel(*key[:4], lamport=lamport)
+        kernel = Fc1Kernel(*key[:4], lamport=lamport, rearm_prev=key[5])
         compiled = _compiled[key] = cute.compile(kernel, *args, stream)
     compiled(*args, stream)
