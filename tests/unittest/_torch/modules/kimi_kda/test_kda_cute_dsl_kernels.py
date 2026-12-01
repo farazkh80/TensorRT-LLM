@@ -19,6 +19,7 @@ from tensorrt_llm._torch.attention.kernels.blackwell.kimi_k3_kda import (  # noq
     gated_rmsnorm,
     reset_state_rows,
 )
+from tensorrt_llm._torch.modules.kimi_k3_fgs import kda_chain  # noqa: E402
 from tensorrt_llm._torch.modules.kimi_kda import kimi_kda_mixer  # noqa: E402
 from tensorrt_llm._torch.modules.kimi_kda._kda_decode import (
     run_kda_decode_fusion_cuda,  # noqa: E402
@@ -258,10 +259,13 @@ _BF16_NEG_ZERO = -32768
         "persistent_212",
     ],
 )
+@pytest.mark.parametrize("store", ["tma", "st"])
 @pytest.mark.parametrize("inputs", ["random", "signed_zero_output"])
 @pytest.mark.parametrize("batch", [1, 4, 16, 33])
 @torch.no_grad()
-def test_decode_fgs_producer_matches_default(batch: int, inputs: str, producer: dict) -> None:
+def test_decode_fgs_producer_matches_default(
+    batch: int, inputs: str, store: str, producer: dict
+) -> None:
     """fgs_producer output equals the default build's with -0.0 mapped to +0.0, covers every
     16-B chunk of a -0.0-initialized buffer and writes nothing past H*128 in a padded row."""
     t = _DecodeInputs(batch, seed=90 + batch)
@@ -287,7 +291,7 @@ def test_decode_fgs_producer_matches_default(batch: int, inputs: str, producer: 
         return rows.view(torch.int16), conv, state
 
     ref, conv_ref, state_ref = run()
-    out, conv, state = run(fgs_producer=True, fgs_tma_store=True, **producer)
+    out, conv, state = run(fgs_producer=True, fgs_tma_store=store == "tma", **producer)
     expected = torch.where(ref[:, :DIM] == _BF16_NEG_ZERO, 0, ref[:, :DIM])
     if inputs == "signed_zero_output":
         assert (ref[:, :DIM] == _BF16_NEG_ZERO).any()
@@ -350,6 +354,92 @@ def test_decode_fgs_consumer_waits_for_late_inputs() -> None:
     assert torch.equal(out, ref)
     assert torch.equal(state, state_ref)
     assert torch.equal(conv, conv_ref)
+
+
+_CORE_SYNC_VARIANTS = {
+    "sw_check": dict(fgs_input_check="sw"),
+    "st_store": dict(fgs_tma_store=False),
+    "sw_check_st_store": dict(fgs_input_check="sw", fgs_tma_store=False),
+}
+
+
+@pytest.mark.parametrize("variant", list(_CORE_SYNC_VARIANTS))
+@pytest.mark.parametrize("late_gate", [False, True], ids=["gate_setup", "gate_late"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["grid", "persistent"])
+@pytest.mark.parametrize("batch", [1, 16, 64])
+@torch.no_grad()
+def test_decode_fgs_sw_check_and_st_store_match_tma(
+    batch: int, persistent: bool, late_gate: bool, variant: str
+) -> None:
+    """The software input check and the st.global.v4 output store give the bits of the TMA
+    check + TMA store build on inputs written before launch."""
+    t = _DecodeInputs(batch, seed=110 + batch)
+    _canonical_inputs(t)
+    chained = dict(fgs_consumer=True, fgs_producer=True, fgs_tma_store=True)
+    chained["fgs_late_gate"] = late_gate
+    if persistent:
+        chained.update(fgs_persistent=True, fgs_prefetch_next=True)
+    ref, conv_ref, state_ref = _decode_fgs_run(t, **chained)
+    out, conv, state = _decode_fgs_run(t, **{**chained, **_CORE_SYNC_VARIANTS[variant]})
+    assert torch.equal(out, ref)
+    assert torch.equal(state, state_ref)
+    assert torch.equal(conv, conv_ref)
+
+
+@pytest.mark.parametrize("late_gate", [False, True], ids=["gate_setup", "gate_late"])
+@torch.no_grad()
+def test_decode_fgs_sw_check_waits_for_late_inputs(late_gate: bool) -> None:
+    """test_decode_fgs_consumer_waits_for_late_inputs for the software check."""
+    t = _DecodeInputs(1, seed=4)
+    _canonical_inputs(t)
+    ref, conv_ref, state_ref = _decode_fgs_run(t)
+    final = (t.qkvg.clone(), t.g.clone(), t.bfa.clone())
+    kwargs = dict(fgs_consumer=True, fgs_input_check="sw", fgs_late_gate=late_gate)
+    _decode_fgs_run(t, **kwargs)
+    for buf in (t.qkvg, t.g, t.bfa):
+        buf.fill_(-0.0)
+    writer = torch.cuda.Stream()
+    writer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(writer):
+        for buf, value in zip((t.g, t.bfa, t.qkvg), (final[1], final[2], final[0])):
+            torch.cuda._sleep(100_000)
+            buf.copy_(value)
+    out, conv, state = _decode_fgs_run(t, **kwargs)
+    torch.cuda.synchronize()
+    assert torch.equal(out, ref)
+    assert torch.equal(state, state_ref)
+    assert torch.equal(conv, conv_ref)
+
+
+@pytest.mark.parametrize("late_gate", [False, True], ids=["gate_setup", "gate_late"])
+@torch.no_grad()
+def test_decode_fgs_sw_check_falls_back_to_grid_wait(late_gate: bool) -> None:
+    """Chunks that stay -0.0 past the spin budget are taken as final after griddepcontrol.wait."""
+    t = _DecodeInputs(4, seed=8)
+    _canonical_inputs(t)
+    for buf in (t.qkvg, t.g, t.bfa):
+        buf.view(torch.int16)[1::2, ::40] = _BF16_NEG_ZERO
+    ref, conv_ref, state_ref = _decode_fgs_run(t)
+    out, conv, state = _decode_fgs_run(
+        t,
+        fgs_consumer=True,
+        fgs_input_check="sw",
+        fgs_max_spins=4,
+        fgs_late_gate=late_gate,
+    )
+    assert torch.equal(out, ref)
+    assert torch.equal(state, state_ref)
+    assert torch.equal(conv, conv_ref)
+
+
+@pytest.mark.parametrize(
+    "rows, check, tma_store",
+    [(16, "tma", True), (32, "sw", False), (64, "sw", False), (128, "tma", True)],
+)
+def test_decode_core_sync_kwargs_by_rows(rows: int, check: str, tma_store: bool) -> None:
+    assert kda_chain.core_sync_kwargs(rows, True, True) == dict(
+        fgs_producer=True, fgs_tma_store=tma_store, fgs_consumer=True, fgs_input_check=check
+    )
 
 
 @pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float32])

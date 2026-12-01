@@ -16,7 +16,8 @@ the caching allocator could hand back.
 :func:`core_kwargs` runs the decode KdaDecodeT1 producer of ``CORE`` at 9..16 rows as one resident wave of
 ``_CORE_CPS`` CTAs per SM, with the chained core waiting for the output gate only in its epilogue and taking first
 the heads qkvg publishes first. :func:`core_sync_kwargs` adds the chained core's sync form: TMA ``report_valid``
-loads in the consumer and a TMA store of the core output per item in the producer.
+loads in the consumer and a TMA store of the core output per item in the producer, or at 32..64 rows a software
+input check and plain 16-B stores.
 """
 
 from typing import Dict, Optional, Tuple
@@ -138,16 +139,23 @@ def bfa_on_main_stream() -> bool:
     return False
 
 
+# At these rows every head finishes in the core's last wave, where the TMA input check and the TMA store measure
+# slower than the software poll and plain 16-B stores.
+_CORE_SW_ROWS = (32, 64)
+
+
 def core_sync_kwargs(rows: int, consumer: bool, producer: bool) -> Dict[str, object]:
     """``kda_decode_t1`` kwargs of the decode core's sync form: TMA ``report_valid`` loads in the consumer, a TMA
-    store of the core output in the producer."""
+    store of the core output in the producer; at ``_CORE_SW_ROWS`` the software input check and ``st.global.v4``
+    stores instead."""
+    tma = not _CORE_SW_ROWS[0] <= rows <= _CORE_SW_ROWS[1]
     kwargs: Dict[str, object] = {}
     if producer:
         kwargs["fgs_producer"] = True
-        kwargs["fgs_tma_store"] = True
+        kwargs["fgs_tma_store"] = tma
     if consumer:
         kwargs["fgs_consumer"] = True
-        kwargs["fgs_input_check"] = "tma"
+        kwargs["fgs_input_check"] = "tma" if tma else "sw"
     return kwargs
 
 

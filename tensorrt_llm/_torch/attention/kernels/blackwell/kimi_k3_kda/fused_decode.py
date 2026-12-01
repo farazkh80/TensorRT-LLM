@@ -30,10 +30,10 @@ consumer that validates its input per 16 B (TMA report_valid, bf16 -0.0
 sentinel): work items are issued in head groups (all rows of heads
 [g, g + head_group) before the next group; a 1-D grid, or a one-wave persistent
 grid looping over the items), PDL dependents are released at kernel entry, and
-each item's output is written through one TMA store from shared memory (whole 16-B
-chunks, -0.0 mapped to +0.0); the staging is reused only after
-``cp.async.bulk.wait_group.read``. Values are otherwise bit-identical to the default
-build.
+the output is written in whole 16-B chunks with -0.0 mapped to +0.0: with
+``tma_store`` through one TMA store per item from shared memory, whose staging is
+reused only after ``cp.async.bulk.wait_group.read``, otherwise one ``st.global.v4``
+per chunk. Values are otherwise bit-identical to the default build.
 
 ``fgs_consumer`` reads the projection inputs (x and the output gate from qkvg, g, beta)
 from fine-grained-sync slots instead of waiting for the PDL primary grid: the state rows
@@ -41,11 +41,16 @@ are prefetched first, then warp 0 issues the item's boxes (q, k, v and the outpu
 qkvg, g, the 16-B beta chunk its 8 heads share) into shared memory by TMA with
 ``report_valid`` (the TMA unit tests element 0 of every 16 B for the bf16 -0.0 sentinel)
 onto a v1 mbarrier, waits for the primary phase and re-issues every box while a completion
-reports a sentinel; the setup items then read shared memory. No software load touches a
-slot. Both modes combine: the consumer of qkvg / g / beta is then also the producer of the
-core output, also as a one-wave persistent grid, where every item validates its own inputs.
-With ``late_gate`` the consumer validates the output gate only in the epilogue (warp 0,
-right before the gated RMSNorm), so the state update does not wait for it.
+reports a sentinel; the setup items then read shared memory, and no software load touches a
+slot. With the software check (``input_tma`` off) the setup warps instead read every input
+as 16-B chunks with ``ld.relaxed.gpu`` loads; a chunk counts as written once its element 0
+is not the sentinel. While any lane of a warp holds an unwritten chunk, the whole warp
+sleeps (exponential back-off) and reloads all of its chunks; after ``max_spins`` rounds it
+falls back to ``griddepcontrol.wait`` and takes the values it then reads. Both modes
+combine: the consumer of qkvg / g / beta is then also the producer of the core output, also
+as a one-wave persistent grid, where every item validates its own inputs. With
+``late_gate`` the consumer validates the output gate only in the epilogue (warp 0, right
+before the gated RMSNorm), so the state update does not wait for it.
 """
 
 from functools import cache
@@ -54,6 +59,7 @@ import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
+from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
@@ -74,6 +80,10 @@ TMA_IN_SMEM = 128 + 5 * D * 2 + 128
 TMA_OUT_SMEM = D * 2
 TMA_BOX_BYTES = D * 2
 TMA_BETA_BYTES = 16
+BF16_NEG_ZERO = 0x8000
+SPIN_NS_MIN = 32
+SPIN_NS_MAX = 2048
+INPUT_CHECKS = ("sw", "tma")
 
 
 def cta_smem_bytes(warps: int, ring: int, extra: int = 0) -> int:
@@ -140,6 +150,73 @@ def _bf16x2_pzo(lo, hi, hw, *, loc=None, ip=None):
     )
 
 
+@dsl_user_op
+def _ld_relaxed_v4(addr, reload, *, loc=None, ip=None):
+    """16-B ``ld.relaxed.gpu.global`` (never served from a stale L1 line) as four int32; a
+    ``reload`` is never merged with or hoisted above an earlier load of the address."""
+    res = llvm.inline_asm(
+        ir.Type.parse("!llvm.struct<(i32,i32,i32,i32)>"),
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
+        "ld.relaxed.gpu.global.v4.b32 {$0, $1, $2, $3}, [$4];",
+        "=r,=r,=r,=r,l,~{memory}" if reload else "=r,=r,=r,=r,l",
+        has_side_effects=reload,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+    return [cutlass.Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+@dsl_user_op
+def _bf16_at(w0, w1, w2, w3, e, *, loc=None, ip=None):
+    """FP32 value of BF16 element ``e`` (0..7) of the 16-B chunk held in words w0..w3."""
+    return F32(
+        llvm.inline_asm(
+            T.f32(),
+            [cutlass.Int32(v).ir_value(loc=loc, ip=ip) for v in (w0, w1, w2, w3, e)],
+            "{ .reg .pred p; .reg .b32 a, b, s; "
+            "and.b32 s, $5, 2; setp.ne.b32 p, s, 0; selp.b32 a, $2, $1, p; selp.b32 b, $4, $3, p; "
+            "and.b32 s, $5, 4; setp.ne.b32 p, s, 0; selp.b32 a, b, a, p; "
+            "and.b32 s, $5, 1; setp.ne.b32 p, s, 0; and.b32 b, a, 0xFFFF0000; shl.b32 a, a, 16; "
+            "selp.b32 $0, b, a, p; }",
+            "=f,r,r,r,r,r",
+            has_side_effects=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+    )
+
+
+@dsl_user_op
+def _nanosleep(ns, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [cutlass.Int32(ns).ir_value(loc=loc, ip=ip)],
+        "nanosleep.u32 $0;",
+        "r",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
+@dsl_user_op
+def _store_global_v4(addr, w0, w1, w2, w3, *, loc=None, ip=None):
+    llvm.inline_asm(
+        None,
+        [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)]
+        + [cutlass.Int32(w).ir_value(loc=loc, ip=ip) for w in (w0, w1, w2, w3)],
+        "st.global.v4.b32 [$0], {$1, $2, $3, $4};",
+        "l,r,r,r,r,~{memory}",
+        has_side_effects=True,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+        loc=loc,
+        ip=ip,
+    )
+
+
 def _sigmoid(x):
     return 1.0 / (1.0 + cute.math.exp(-x, fastmath=True))
 
@@ -170,6 +247,7 @@ class KdaDecodeT1:
         with_head_order: bool = False,
         input_tma: bool = False,
         tma_store: bool = False,
+        max_spins: int = 0,
     ):
         assert v_split in (1, 2, 4)
         self.heads = heads
@@ -195,10 +273,13 @@ class KdaDecodeT1:
         self.use_pdl = use_pdl
         # Resident CTAs per SM requested from the register allocator (0: no bound).
         self.min_blocks = min_blocks
-        assert input_tma == fgs_consumer and (not input_tma or heads % 8 == 0)
-        assert tma_store == store16
+        assert not fgs_consumer or heads % 8 == 0
+        assert not input_tma or fgs_consumer
+        assert input_tma or not fgs_consumer or max_spins > 0
+        assert not tma_store or store16
         self.input_tma = input_tma
         self.tma_store = tma_store
+        self.max_spins = max_spins
         self.smem_bytes = cta_smem_bytes(warps, self.ring, tma_smem_bytes(input_tma, tma_store))
         # The fgs_producer parts, separable for A/B: launch_dependents at entry; whole 16-B chunks
         # with -0.0 -> +0.0; head_group > 0: a 1-D grid over (row, head) items, all
@@ -745,6 +826,18 @@ class KdaDecodeT1:
         if cutlass.const_expr(not prefetch):
             self._load_state(state, state_s, state_regs, lane, warp, row_base, head, slot)
         lanes_used = self.rows_per_cta // 4
+        sw_check = wait_inputs and self.fgs_consumer and not self.input_tma
+        if cutlass.const_expr(sw_check and self.late_gate):
+            # Warp 0 issues its output-gate load now and checks it only in the epilogue. Lanes 2i
+            # and 2i+1 share the chunk of channels 8i..8i+7; idle lanes load the CTA's first one.
+            gate_words = cute.make_rmem_tensor((4,), cutlass.Int32)
+            gate_addr = cutlass.Int64(0)
+            if tidx < 32:
+                ch0 = row_base + 4 * cute.min(lane, cutlass.Int32(lanes_used - 1))
+                gate_addr = (output_gate[(None, head, row)].iterator + (ch0 - ch0 % 8)).toint()
+                first = _ld_relaxed_v4(gate_addr, True)
+                for j in cutlass.range_constexpr(4):
+                    gate_words[j] = first[j]
         xs_v = gs_v = ogs_v = bs_v = None
         if cutlass.const_expr(wait_inputs and self.input_tma):
             if warp == 0:
@@ -781,6 +874,15 @@ class KdaDecodeT1:
                 cur = cute.make_rmem_tensor((4,), BF16)
                 if cutlass.const_expr(wait_inputs and self.input_tma):
                     cute.copy(copy_bf16x4, _aligned(xs_v[(None, cl, sec)], 8), cur)
+                elif cutlass.const_expr(sw_check):
+                    # Lanes 2i and 2i+1 share the 16-B chunk of channels 8i..8i+7.
+                    words = cute.make_rmem_tensor((4,), cutlass.Int32)
+                    addr = x[(None, cl - cl % 2, sec, head, row)].iterator.toint()
+                    self._fgs_wait(words, 1, addr, addr, addr)
+                    odd = cl % 2 == 1
+                    cur_bits = cute.recast_tensor(cur, cutlass.Int32)
+                    cur_bits[0] = cutlass.Int32(cutlass.select_(odd, words[2], words[0]))
+                    cur_bits[1] = cutlass.Int32(cutlass.select_(odd, words[3], words[1]))
                 else:
                     cute.copy(copy_bf16x4, _aligned(x[(None, cl, sec, head, row)], 8), cur)
                 silu = cute.make_rmem_tensor((4,), F32)
@@ -817,6 +919,41 @@ class KdaDecodeT1:
                     normw_s[c] = norm_weight[c]
                     if c == 0:
                         scalars[0] = _sigmoid(bs_v[head % 8].to(F32))
+                elif cutlass.const_expr(sw_check and self.late_gate):
+                    words = cute.make_rmem_tensor((8,), cutlass.Int32)
+                    self._fgs_wait(
+                        words,
+                        2,
+                        (raw_gate[(None, head, row)].iterator + (c - c % 8)).toint(),
+                        (raw_beta[(None, row)].iterator + (head - head % 8)).toint(),
+                        0,
+                    )
+                    g = _bf16_at(words[0], words[1], words[2], words[3], c % 8) + dt_bias[c, head]
+                    decay_s[c] = cute.math.exp(self.lower_bound * _sigmoid(a * g), fastmath=True)
+                    normw_s[c] = norm_weight[c]
+                    if c == 0:
+                        scalars[0] = _sigmoid(
+                            _bf16_at(words[4], words[5], words[6], words[7], head % 8)
+                        )
+                elif cutlass.const_expr(sw_check):
+                    # Eight lanes share each 16-B chunk of g and of the output gate; every lane
+                    # also checks the chunk holding this head's beta.
+                    words = cute.make_rmem_tensor((12,), cutlass.Int32)
+                    self._fgs_wait(
+                        words,
+                        3,
+                        (raw_gate[(None, head, row)].iterator + (c - c % 8)).toint(),
+                        (output_gate[(None, head, row)].iterator + (c - c % 8)).toint(),
+                        (raw_beta[(None, row)].iterator + (head - head % 8)).toint(),
+                    )
+                    g = _bf16_at(words[0], words[1], words[2], words[3], c % 8) + dt_bias[c, head]
+                    decay_s[c] = cute.math.exp(self.lower_bound * _sigmoid(a * g), fastmath=True)
+                    gate_s[c] = _sigmoid(_bf16_at(words[4], words[5], words[6], words[7], c % 8))
+                    normw_s[c] = norm_weight[c]
+                    if c == 0:
+                        scalars[0] = _sigmoid(
+                            _bf16_at(words[8], words[9], words[10], words[11], head % 8)
+                        )
                 else:
                     g = raw_gate[c, head, row].to(F32) + dt_bias[c, head]
                     decay_s[c] = cute.math.exp(self.lower_bound * _sigmoid(a * g), fastmath=True)
@@ -943,11 +1080,27 @@ class KdaDecodeT1:
                 ch0 = row_base + 4 * cute.min(lane, cutlass.Int32(lanes_used - 1))
                 for e in cutlass.range_constexpr(4):
                     gate_r[e] = _sigmoid(ogs_v[ch0 + e].to(F32))
-        if cutlass.const_expr(self.store16):
-            # Even lanes stage their own four channels and their odd neighbour's as one 16-B chunk.
+        elif cutlass.const_expr(sw_check and self.late_gate):
             if tidx < 32:
-                # The previous item's store must have read the staging before it is rewritten.
-                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                self._fgs_wait(gate_words, 1, gate_addr, gate_addr, gate_addr, loaded=True)
+                ch0 = row_base + 4 * cute.min(lane, cutlass.Int32(lanes_used - 1))
+                for e in cutlass.range_constexpr(4):
+                    gate_r[e] = _sigmoid(
+                        _bf16_at(
+                            gate_words[0],
+                            gate_words[1],
+                            gate_words[2],
+                            gate_words[3],
+                            (ch0 + e) % 8,
+                        )
+                    )
+        if cutlass.const_expr(self.store16):
+            # Even lanes stage or store their own four channels and their odd neighbour's as one
+            # 16-B chunk.
+            if tidx < 32:
+                if cutlass.const_expr(self.tma_store):
+                    # The previous item's store must have read the staging before it is rewritten.
+                    cute.arch.cp_async_bulk_wait_group(0, read=True)
                 rstd = cute.math.rsqrt(sum_sq * (1.0 / D) + self.norm_eps)
                 yf = cute.make_rmem_tensor((8,), F32)
                 for e in cutlass.range_constexpr(4):
@@ -967,16 +1120,23 @@ class KdaDecodeT1:
                             packed[p] = _bf16x2_pzo(yf[2 * p], yf[2 * p + 1], self.hw_pzo)
                             if slot_req < 0:
                                 packed[p] = cutlass.Int32(0)
-                        os_w = cute.make_tensor(
-                            cute.recast_ptr(o_s.iterator, dtype=cutlass.Int32),
-                            cute.make_layout((self.rows_per_cta // 2,)),
-                        )
-                        for p in cutlass.range_constexpr(4):
-                            os_w[(lane // 2) * 4 + p] = packed[p]
-                cute.arch.fence_proxy("async.shared", space="cta")
-                cute.arch.sync_warp()
-                cute.copy(tma_o, tCsC[(None, 0)], tCgC[(None, rank, head, row)])
-                cute.arch.cp_async_bulk_commit_group()
+                        if cutlass.const_expr(self.tma_store):
+                            os_w = cute.make_tensor(
+                                cute.recast_ptr(o_s.iterator, dtype=cutlass.Int32),
+                                cute.make_layout((self.rows_per_cta // 2,)),
+                            )
+                            for p in cutlass.range_constexpr(4):
+                                os_w[(lane // 2) * 4 + p] = packed[p]
+                        else:
+                            chunk = output[(None, rank * (lanes_used // 2) + lane // 2, head, row)]
+                            _store_global_v4(
+                                chunk.iterator.toint(), packed[0], packed[1], packed[2], packed[3]
+                            )
+                if cutlass.const_expr(self.tma_store):
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
+                    cute.copy(tma_o, tCsC[(None, 0)], tCgC[(None, rank, head, row)])
+                    cute.arch.cp_async_bulk_commit_group()
         else:
             if tidx < lanes_used:
                 rstd = cute.math.rsqrt(sum_sq * (1.0 / D) + self.norm_eps)
@@ -1131,6 +1291,48 @@ class KdaDecodeT1:
                     pending = cutlass.Boolean(False)
         return phase, reissues
 
+    @cute.jit
+    def _fgs_wait(
+        self,
+        words: cute.Tensor,
+        chunks: cutlass.Constexpr[int],
+        a0,
+        a1,
+        a2,
+        loaded: cutlass.Constexpr[bool] = False,
+    ):
+        """Load ``chunks`` 16-B chunks at a0..a2 into ``words`` (``loaded``: they already hold a
+        first load) and return once every lane of the warp holds written ones, or after the
+        ``griddepcontrol.wait`` fallback."""
+        addrs = (a0, a1, a2)
+        bad = cutlass.Boolean(False)
+        for i in cutlass.range_constexpr(chunks):
+            if cutlass.const_expr(not loaded):
+                first = _ld_relaxed_v4(addrs[i], False)
+                for j in cutlass.range_constexpr(4):
+                    words[4 * i + j] = first[j]
+            bad = bad | ((words[4 * i] & 0xFFFF) == BF16_NEG_ZERO)
+        pending = cute.arch.vote_any_sync(bad)
+        sleep_ns = cutlass.Int32(SPIN_NS_MIN)
+        rounds = cutlass.Int32(0)
+        waited = cutlass.Int32(0)
+        while pending:
+            if rounds >= self.max_spins:
+                # The primary grid has completed: the values read next are final.
+                cute.arch.griddepcontrol_wait()
+                waited = cutlass.Int32(1)
+            else:
+                _nanosleep(sleep_ns)
+                sleep_ns = cute.min(sleep_ns * 2, cutlass.Int32(SPIN_NS_MAX))
+            rounds = rounds + 1
+            bad = cutlass.Boolean(False)
+            for i in cutlass.range_constexpr(chunks):
+                w = _ld_relaxed_v4(addrs[i], True)
+                for j in cutlass.range_constexpr(4):
+                    words[4 * i + j] = w[j]
+                bad = bad | ((words[4 * i] & 0xFFFF) == BF16_NEG_ZERO)
+            pending = cute.arch.vote_any_sync(bad) & (waited == 0)
+
 
 @cache
 def _compile(
@@ -1158,6 +1360,7 @@ def _compile(
     with_head_order: bool = False,
     input_tma: bool = False,
     tma_store: bool = False,
+    max_spins: int = 0,
 ):
     d = heads * D
     rows, slots, conv_slots = cute.sym_int(), cute.sym_int(), cute.sym_int()
@@ -1175,8 +1378,10 @@ def _compile(
             BF16, shape, stride=(row_stride,) + inner, assumed_align=16 if chunked else align
         )
 
+    # The consumer's slots (TMA boxes or 16-B software loads) need 16-B aligned rows.
+    chunked = fgs_consumer
     args = (
-        rows_of((rows, 3 * d), input_tma, 4, 8),
+        rows_of((rows, 3 * d), chunked, 4, 8),
         compact(F32, (3, 4, d)),
         make_fake_tensor(
             BF16,
@@ -1184,8 +1389,8 @@ def _compile(
             stride=(cute.sym_int64(divisibility=4), 3, 1),
             assumed_align=8,
         ),
-        rows_of((rows, d), input_tma),
-        rows_of((rows, heads), input_tma),
+        rows_of((rows, d), chunked),
+        rows_of((rows, heads), chunked),
         compact(F32, (heads,), 4),
         compact(F32, (d,)),
         compact(cutlass.Int32, (rows,), 4),
@@ -1195,7 +1400,7 @@ def _compile(
             stride=(cute.sym_int64(divisibility=4), D * D, D, 1),
             assumed_align=16,
         ),
-        rows_of((rows, heads, D), input_tma),
+        rows_of((rows, heads, D), chunked),
         compact(F32, (D,)),
         rows_of((rows, heads, D), store16, 4, 8),
         make_fake_tensor(cutlass.Int32, (heads,), stride=(1,), assumed_align=4)
@@ -1227,6 +1432,7 @@ def _compile(
         with_head_order,
         input_tma,
         tma_store,
+        max_spins,
     )
     options = "--enable-tvm-ffi"
     if max_regs:
@@ -1412,6 +1618,7 @@ def kda_decode_t1(
     fgs_head_order: torch.Tensor | None = None,
     fgs_input_check: str = "tma",
     fgs_tma_store: bool = False,
+    fgs_max_spins: int = 1 << 16,
 ) -> torch.Tensor:
     """Fused T=1 KDA decode; updates ``conv_state`` and ``state`` rows in place.
 
@@ -1422,14 +1629,14 @@ def kda_decode_t1(
     [slots, H, 128, 128], output_gate BF16 [B, H, 128] (any token stride),
     norm_weight FP32 [128], output BF16 [B, H, 128].
 
-    With ``fgs_producer`` (and ``fgs_tma_store``) the output is published for a
+    With ``fgs_producer`` the output is published for a
     fine-grained-sync consumer that reads it as BF16 [B, H*128] (row stride
     ``output.stride(0)``, a multiple of 8 elements; base 16-B aligned) and checks element 0
     of every 16-B chunk for the -0.0 sentinel: each item's output is written by one TMA
-    store, never as -0.0 (rows with a negative slot publish +0.0), and work
-    items are issued for all rows of ``fgs_head_group`` heads before the next group
-    (default H: heads fastest, the default build's order; 1: rows fastest, which costs
-    2-5 % at B 16-64 on Rubin). The kernel never
+    store (``fgs_tma_store``) or by one ``st.global.v4`` per 16-B chunk, never as -0.0
+    (rows with a negative slot publish +0.0), and work items are issued for all rows of
+    ``fgs_head_group`` heads before the next group (default H: heads fastest, the default
+    build's order; 1: rows fastest, which costs 2-5 % at B 16-64 on Rubin). The kernel never
     writes the sentinel; resetting the buffer to -0.0 between steps is the caller's
     job, as is launching the consumer with PDL (dependents are released at kernel
     entry). ``fgs_persistent`` launches at most one wave (``fgs_ctas``, default every
@@ -1445,12 +1652,14 @@ def kda_decode_t1(
     3 CTAs fit an SM's 64 K registers.
 
     ``fgs_consumer`` reads x, the output gate, raw_gate and raw_beta as fine-grained-sync
-    slots by TMA with ``report_valid`` (see the module docstring; ``fgs_input_check`` must be
-    ``tma``) instead of waiting for the PDL primary grid, also in a persistent grid (every item
-    checks its own inputs). Each of them must be armed with -0.0 before its producer runs, have
-    16-B aligned rows whose stride is a multiple of 8 elements, and be published in whole 16-B
-    chunks, never as -0.0. The state and conv pools and ``state_indices`` are read before any
-    input is validated, so they must be complete when the kernel launches. ``fgs_late_gate``
+    slots (see the module docstring) instead of waiting for the PDL primary grid, also in a
+    persistent grid (every item checks its own inputs): by TMA with ``report_valid`` when
+    ``fgs_input_check`` is ``tma``, or by the ``sw`` poll, which falls back to
+    ``griddepcontrol.wait`` after ``fgs_max_spins`` reload rounds. Each of them must be armed
+    with -0.0 before its producer runs, have 16-B aligned rows whose stride is a multiple of 8
+    elements, and be published in whole 16-B chunks, never as -0.0. The state and conv pools
+    and ``state_indices`` are read before any input is validated, so they must be complete
+    when the kernel launches. ``fgs_late_gate``
     (consumer only, ignored otherwise) validates the output gate in the epilogue instead of the
     setup, after the state update. ``fgs_stats`` is not supported (must be None).
 
@@ -1481,19 +1690,24 @@ def kda_decode_t1(
     )
     if reason is not None:
         raise ValueError(f"kda_decode_t1: unsupported {reason} layout or dtype")
-    if fgs_consumer and fgs_input_check != "tma":
-        raise ValueError("kda_decode_t1: the consumer is built with fgs_input_check='tma' only")
+    if fgs_input_check not in INPUT_CHECKS:
+        raise ValueError(f"kda_decode_t1: fgs_input_check={fgs_input_check!r}; valid: sw, tma")
     if fgs_stats is not None:
         raise ValueError("kda_decode_t1: fgs_stats is not supported")
-    input_tma = fgs_consumer
+    input_tma = fgs_consumer and fgs_input_check == "tma"
     if input_tma and not hasattr(cute.arch, "mbarrier_v1_init"):
         raise ValueError(
             "kda_decode_t1: fgs_input_check='tma' needs CuTe DSL 4.9 (TMA report_valid)"
         )
-    if input_tma and heads % 8:
-        raise ValueError("kda_decode_t1: fgs_input_check='tma' needs a head count divisible by 8")
-    if fgs_tma_store != fgs_producer:
-        raise ValueError("kda_decode_t1: fgs_producer stores by TMA only (fgs_tma_store=True)")
+    if fgs_consumer and heads % 8:
+        raise ValueError("kda_decode_t1: fgs_consumer needs a head count divisible by 8")
+    max_spins = 0
+    if fgs_consumer and not input_tma:
+        if fgs_max_spins < 1:
+            raise ValueError("kda_decode_t1: fgs_input_check='sw' needs fgs_max_spins >= 1")
+        max_spins = fgs_max_spins
+    if fgs_tma_store and not fgs_producer:
+        raise ValueError("kda_decode_t1: fgs_tma_store needs fgs_producer")
     store16 = fgs_producer
     if store16 and (output.stride(0) % 8 or output.data_ptr() % 16):
         raise ValueError("kda_decode_t1: fgs_producer needs 16-B aligned output rows")
@@ -1599,6 +1813,7 @@ def kda_decode_t1(
         with_head_order=fgs_head_order is not None,
         input_tma=input_tma,
         tma_store=fgs_tma_store,
+        max_spins=max_spins,
     )
     fn(
         x,
